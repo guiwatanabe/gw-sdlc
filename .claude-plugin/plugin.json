@@ -1,0 +1,10 @@
+{
+  "name": "gw-sdlc",
+  "description": "SDLC harness for Claude Code",
+  "version": "0.1.0",
+  "author": {
+    "name": "Guilherme Watanabe"
+  },
+  "repository": "https://github.com/guiwatanabe/gw-sdlc",
+  "license": "MIT"
+}

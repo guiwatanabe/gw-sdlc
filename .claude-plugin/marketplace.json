@@ -1,0 +1,14 @@
+{
+  "name": "gw-sdlc",
+  "owner": {
+    "name": "Guilherme Watanabe"
+  },
+  "plugins": [
+    {
+      "name": "gw-sdlc",
+      "source": "./",
+      "description": "SDLC harness for Claude Code"
+    }
+  ],
+  "description": "SDLC harness for Claude Code"
+}

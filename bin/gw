@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""Development cycle helper for Claude Code. Run `gw --help` for the commands."""
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SEPARATORS = set("();<>|&\n")
+PREFIXES = {"rtk", "proxy", "command", "env", "time", "sudo", "then", "do", "else", "if", "!", "{"}
+GIT_OPTIONS_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+COMMIT_OPTIONS_WITH_VALUE = {"--author", "--date", "--cleanup", "--pathspec-from-file"}
+ADDS_TEXT = {
+    "--file", "--template", "--reuse-message", "--reedit-message",
+    "--fixup", "--squash", "--trailer", "--signoff",
+}
+TYPES = (
+    "feat", "fix", "docs", "style", "refactor", "perf",
+    "test", "build", "ci", "chore", "ops", "revert",
+)
+SUBJECT = re.compile(rf"({'|'.join(TYPES)})(\([^()]+\))?!?: \S.*")
+MAX_SUBJECT = 72
+PR_FIELDS = (
+    "number,title,url,state,isDraft,author,body,baseRefName,baseRefOid,headRefName,headRefOid,"
+    "closingIssuesReferences,statusCheckRollup"
+)
+MAX_MATCHES = 60
+SLUG = r"[a-z0-9][a-z0-9._-]*"
+BRANCH = re.compile(rf"({'|'.join(TYPES)})/{SLUG}")
+HOME = Path(os.environ.get("GW_HOME") or Path.home() / ".gw")
+TASKS, DONE, WORKTREES = HOME / "tasks", HOME / "tasks" / "done", HOME / "worktrees"
+TASK_TEMPLATE = """# {task}
+
+Status: planning
+Issue: {issue}
+
+## Repos
+
+{entry}
+
+## Goal
+
+## Done when
+
+## Plan
+
+## Progress
+
+## Open decisions
+"""
+FAILURE_RULE = (
+    "fix only what your change broke. If something was already failing before it, even with an "
+    "obvious fix, stop: show the user the evidence and ask, without editing it."
+)
+HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)(\w+)\1([^\n]*)\n.*?^[ \t]*\2[ \t]*$", re.S | re.M)
+
+
+class Unresolved(Exception):
+    """A commit is present, but not which repo it targets."""
+
+
+def git(cwd, *args, env=None):
+    return subprocess.run(
+        ["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True
+    ).stdout.rstrip()
+
+
+def toplevel(cwd):
+    try:
+        return Path(git(cwd, "rev-parse", "--show-toplevel"))
+    except (subprocess.CalledProcessError, OSError):
+        return None
+
+
+def git_path(repo, name):
+    return repo / git(repo, "rev-parse", "--git-path", name)
+
+
+def git_config(cwd, key):
+    return subprocess.run(
+        ["git", "config", "--get", key], cwd=cwd, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def run_logged(command, cwd, log, env=None):
+    """Run a shell command into a log file, and print the end of it on failure."""
+    with log.open("w") as out:
+        code = subprocess.run(
+            command, shell=True, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out
+        ).returncode
+    if code:
+        print("\n".join(log.read_text(errors="replace").splitlines()[-60:]), flush=True)
+    return code
+
+
+def check_command(repo):
+    configured = git_config(repo, "gw.check")
+    if configured:
+        return configured
+    for name in ("GNUmakefile", "makefile", "Makefile"):
+        makefile = repo / name
+        if makefile.is_file():
+            found = re.search(r"^validate\s*:(?!=)", makefile.read_text(errors="replace"), re.M)
+            return "make validate" if found else None
+    return None
+
+
+def fingerprint(repo):
+    """Tree hash of everything on disk that git doesn't ignore, staged or not."""
+    with tempfile.TemporaryDirectory() as tmp:
+        index = git_path(repo, "index")
+        if index.exists():
+            shutil.copy2(index, f"{tmp}/index")
+        # A throwaway object dir keeps untracked content out of the real repo.
+        os.mkdir(f"{tmp}/objects")
+        env = {
+            **os.environ,
+            "GIT_INDEX_FILE": f"{tmp}/index",
+            "GIT_OBJECT_DIRECTORY": f"{tmp}/objects",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(git_path(repo, "objects").resolve()),
+        }
+        git(repo, "add", "-A", env=env)
+        return git(repo, "write-tree", env=env)
+
+
+def pass_record(repo, command):
+    return f"{fingerprint(repo)} {command}"
+
+
+def has_pass(repo, command):
+    marker = git_path(repo, "gw-pass")
+    return marker.exists() and marker.read_text() == pass_record(repo, command)
+
+
+def check(force):
+    repo = toplevel(os.getcwd())
+    if not repo:
+        sys.exit("gw: not inside a git repo")
+    command = check_command(repo)
+    if not command:
+        sys.exit("gw: no check configured. Set one with: git config gw.check '<command>'")
+    if not force and has_pass(repo, command):
+        print(f"gw: already passed on this exact code ({command})")
+        return
+    before = pass_record(repo, command)
+    log = git_path(repo, "gw-check.log")
+    print(f"gw: running {command} in {repo}", flush=True)
+    code = run_logged(command, repo, log)
+    if code:
+        sys.exit(
+            f"gw: FAILED (exit {code}). Full log: {log}\n"
+            f"gw: {FAILURE_RULE}"
+        )
+    if pass_record(repo, command) != before:
+        sys.exit("gw: files changed while the check ran, so nothing was recorded. Run gw check again.")
+    git_path(repo, "gw-pass").write_text(before)
+    print("gw: passed")
+
+
+def change_dir(cwd, target):
+    target = os.path.expanduser(os.path.expandvars(target))
+    if target == "-" or "$" in target or "`" in target:
+        return None
+    if os.path.isabs(target):
+        return target
+    return os.path.join(cwd, target) if cwd else None
+
+
+def segments(command):
+    lexer = shlex.shlex(
+        HEREDOC.sub(r"\3", command.replace("\\\n", " ")), posix=True, punctuation_chars="();<>|&\n"
+    )
+    lexer.whitespace = " \t\r"
+    lexer.commenters = ""
+    current = []
+    for token in lexer:
+        if token and set(token) <= SEPARATORS:
+            yield current
+            current = []
+        else:
+            current.append(token)
+    yield current
+
+
+def find_commits(command, cwd):
+    """(directory, arguments) of every `git commit` a shell command would run."""
+    commits = []
+    try:
+        for words in segments(command):
+            while words and (words[0] in PREFIXES or re.match(r"\w+=", words[0])):
+                words = words[1:]
+            if not words:
+                continue
+            if words[0] in ("cd", "pushd"):
+                cwd = change_dir(cwd, words[1] if len(words) > 1 else "~")
+            elif os.path.basename(words[0]) == "git":
+                where, rest = cwd, words[1:]
+                while rest and rest[0].startswith("-"):
+                    takes_value = rest[0] in GIT_OPTIONS_WITH_VALUE
+                    if rest[0] == "-C" and len(rest) > 1:
+                        where = change_dir(where, rest[1])
+                    rest = rest[2 if takes_value else 1:]
+                if rest and rest[0] == "commit":
+                    if where is None:
+                        raise Unresolved
+                    commits.append((where, rest[1:]))
+    except ValueError:
+        if re.search(r"\bgit\b[^\n]*\bcommit\b", command):
+            raise Unresolved
+    return commits
+
+
+def message_problem(args):
+    """Why a commit's message breaks the standard, or None."""
+    messages, keeps_message = [], False
+    args = list(args)
+    while args:
+        arg = args.pop(0)
+        if arg == "--":
+            break
+        name, has_value, value = arg.partition("=")
+        if name == "--message":
+            messages.append(value if has_value else args.pop(0) if args else "")
+        elif name == "--no-edit":
+            keeps_message = True
+        elif name in ADDS_TEXT:
+            return f"`{name}` isn't allowed, the message must come from a single -m"
+        elif name in COMMIT_OPTIONS_WITH_VALUE:
+            if not has_value and args:
+                args.pop(0)
+        elif re.match(r"-[^-]", arg):
+            for at, flag in enumerate(arg[1:], start=2):
+                if flag in "FCcts":
+                    return f"`-{flag}` isn't allowed, the message must come from a single -m"
+                if flag == "m":
+                    messages.append(arg[at:] or (args.pop(0) if args else ""))
+                if flag in "mSu":
+                    break
+    if not messages:
+        return None if keeps_message else "there is no -m message"
+    if len(messages) > 1 or "\n" in messages[0].strip():
+        return "it must be a single line, with no body or trailers"
+    subject = messages[0].strip()
+    if not SUBJECT.fullmatch(subject):
+        return f"{subject!r} isn't `type(scope): subject`, with type one of {', '.join(TYPES)}"
+    if len(subject) > MAX_SUBJECT:
+        return f"it has {len(subject)} characters and the limit is {MAX_SUBJECT}"
+    return None
+
+
+def respond(event, **fields):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": event["hook_event_name"], **fields}}))
+
+
+def before_commit(event, command):
+    try:
+        commits = find_commits(command, event["cwd"])
+    except Unresolved:
+        return deny(
+            event,
+            "can't tell which repo this commit targets. Run it on its own as "
+            "`git -C <literal path> commit -m '<message>'`.",
+        )
+    problems, unchecked = [], []
+    for where, args in commits:
+        problem = message_problem(args)
+        if problem:
+            problems.append(
+                f"the commit message breaks the standard: {problem}. Use one line in English, e.g. "
+                "`git commit -m 'feat(auth): add session expiry'`, without a Co-Authored-By line."
+            )
+        repo = toplevel(where)
+        check_cmd = repo and check_command(repo)
+        if repo and not check_cmd:
+            unchecked.append(str(repo))
+        elif repo and not has_pass(repo, check_cmd):
+            problems.append(
+                f"the current code in {repo} has no passing check. Run `cd {shlex.quote(str(repo))} "
+                "&& gw check`, then commit in a separate call. Any edit after a pass needs a new check. "
+                f"If it fails, {FAILURE_RULE}"
+            )
+    if problems:
+        deny(event, "\n".join(dict.fromkeys(problems)))
+    elif unchecked:
+        respond(
+            event,
+            additionalContext=f"gw: no check is configured for {', '.join(unchecked)}, so this commit "
+            "was not verified. Tell the user, and suggest `git config gw.check '<command>'`.",
+        )
+
+
+def after_commit(event, command):
+    notes = []
+    for where, _ in find_commits(command, event["cwd"]):
+        # A `cd` in the command may already be reflected in the event's cwd.
+        repo = toplevel(where) or toplevel(event["cwd"])
+        left_out = repo and check_command(repo) and git(repo, "status", "--porcelain")
+        if left_out:
+            notes.append(
+                f"gw: these changes in {repo} were left out of the commit, but were on disk when the "
+                f"check passed, so the commit alone was not tested. Tell the user:\n{left_out}"
+            )
+    if notes:
+        respond(event, additionalContext="\n".join(dict.fromkeys(notes)))
+
+
+def deny(event, reason):
+    respond(event, permissionDecision="deny", permissionDecisionReason=f"gw: {reason}")
+
+
+def hook():
+    event = json.load(sys.stdin)
+    command = event.get("tool_input", {}).get("command", "")
+    if "commit" not in command:
+        return
+    if event["hook_event_name"] == "PostToolUse":
+        return after_commit(event, command)
+    try:
+        before_commit(event, command)
+    except Exception as error:
+        deny(event, f"the commit gate itself failed ({type(error).__name__}: {error}). Tell the user.")
+
+
+def fetch(repo, *refs):
+    git(repo, "fetch", "--quiet", "origin", *refs, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+
+
+def base_ref(repo):
+    """The branch that work starts from and merges into, freshly fetched."""
+    if "origin" not in git(repo, "remote").split():
+        return git(repo, "symbolic-ref", "--short", "HEAD")
+    fetch(repo)
+    if git(repo, "for-each-ref", "refs/remotes/origin/dev"):
+        return "origin/dev"
+    return git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+
+
+def main_checkout(cwd):
+    """The repo's main checkout, even from inside one of its worktrees."""
+    return Path(git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")).parent
+
+
+def create_workspace(repo, task, branch):
+    base = base_ref(repo)
+    worktree = WORKTREES / repo.name / task
+    git(repo, "worktree", "add", "--quiet", "--no-track", "-b", branch, str(worktree), base)
+    git(repo, "config", f"branch.{branch}.gw-base", base)
+    print(f"gw: worktree {worktree} ({branch} from {base})", flush=True)
+    return worktree, f"- {repo}: branch `{branch}` from `{base}`, worktree `{worktree}`"
+
+
+def run_setup(repo, worktree):
+    setup = git_config(repo, "gw.setup")
+    if not setup:
+        print("gw: no setup command, so dependencies aren't installed. Set one with: git config gw.setup '<command>'")
+        return
+    print(f"gw: running {setup}", flush=True)
+    log = git_path(worktree, "gw-setup.log")
+    code = run_logged(setup, worktree, log, env={**os.environ, "GW_REPO": str(repo)})
+    if code:
+        sys.exit(f"gw: setup FAILED (exit {code}). The worktree was kept, so fix it there. Full log: {log}")
+    print("gw: ready")
+
+
+def open_task(task):
+    task_file = TASKS / f"{task}.md"
+    if not re.fullmatch(SLUG, task) or not task_file.exists():
+        sys.exit(f"gw: no open task {task!r}. See: gw tasks")
+    return task_file
+
+
+def start(branch, issue):
+    if not toplevel(os.getcwd()):
+        sys.exit("gw: not inside a git repo")
+    if not BRANCH.fullmatch(branch):
+        sys.exit(f"gw: {branch!r} isn't `type/slug` in lower case, with type one of {', '.join(TYPES)}")
+    task = branch.split("/", 1)[1]
+    task_file = TASKS / f"{task}.md"
+    for existing in (task_file, DONE / f"{task}.md"):
+        if existing.exists():
+            sys.exit(f"gw: task {task} already exists: {existing}")
+
+    repo = main_checkout(os.getcwd())
+    worktree, entry = create_workspace(repo, task, branch)
+    TASKS.mkdir(parents=True, exist_ok=True)
+    task_file.write_text(TASK_TEMPLATE.format(task=task, issue=issue or "none", entry=entry))
+    print(f"gw: task file {task_file}", flush=True)
+    run_setup(repo, worktree)
+
+
+def add_repo(task):
+    task_file = open_task(task)
+    if not toplevel(os.getcwd()):
+        sys.exit("gw: not inside a git repo")
+    existing = sorted(WORKTREES.glob(f"*/{task}"))
+    if not existing:
+        sys.exit(f"gw: task {task} has no worktree to take the branch name from")
+    repo = main_checkout(os.getcwd())
+    worktree, entry = create_workspace(repo, task, git(existing[0], "branch", "--show-current"))
+    text, heading = task_file.read_text(), "\n\n## Goal"
+    if heading in text:
+        text = text.replace(heading, f"\n{entry}{heading}", 1)
+    else:
+        text = f"{text.rstrip()}\n\n{entry}\n"
+    task_file.write_text(text)
+    run_setup(repo, worktree)
+
+
+def show_issue(issue):
+    command = git_config(os.getcwd(), "gw.issue")
+    if "{id}" not in command:
+        sys.exit("gw: no issue command. Set one with: git config --global gw.issue '<command with {id}>'")
+    if issue.startswith("-"):
+        sys.exit(f"gw: {issue!r} isn't an issue id")
+    sys.exit(subprocess.run(command.replace("{id}", shlex.quote(issue)), shell=True).returncode)
+
+
+def list_tasks():
+    for task_file in sorted(TASKS.glob("*.md")):
+        status = re.search(r"^Status: *(.*)$", task_file.read_text(), re.M)
+        print(f"{task_file.stem}  [{status[1] if status else '?'}]  {task_file}")
+
+
+def is_merged(repo, branch, base):
+    """True if merging the branch would change nothing, which also covers squash merges."""
+    merge = subprocess.run(
+        ["git", "merge-tree", "--write-tree", base, branch], cwd=repo, capture_output=True, text=True
+    )
+    return merge.returncode == 0 and merge.stdout.strip() == git(repo, "rev-parse", f"{base}^{{tree}}")
+
+
+def finish(task):
+    task_file = open_task(task)
+    found, problems = [], []
+    for worktree in sorted(WORKTREES.glob(f"*/{task}")):
+        repo = main_checkout(worktree)
+        branch = git(worktree, "branch", "--show-current")
+        base = git_config(repo, f"branch.{branch}.gw-base") if branch else ""
+        found.append((repo, worktree, branch))
+        if git(worktree, "status", "--porcelain"):
+            problems.append(f"{worktree} has uncommitted changes")
+        if not base:
+            problems.append(f"{worktree} isn't on a branch created by gw start")
+            continue
+        if base.startswith("origin/"):
+            fetch(repo)
+        if not is_merged(repo, branch, base):
+            problems.append(f"{worktree} has work that isn't in {base}")
+    if problems:
+        sys.exit("gw: nothing was removed:\n" + "\n".join(f"- {problem}" for problem in problems))
+    for repo, worktree, branch in found:
+        git(repo, "worktree", "remove", str(worktree))
+        git(repo, "branch", "-D", branch)
+        print(f"gw: removed {worktree} and local branch {branch}")
+    DONE.mkdir(exist_ok=True)
+    task_file.rename(DONE / task_file.name)
+    print(f"gw: task file archived in {DONE}")
+
+
+def gh_json(repo, *args):
+    result = subprocess.run(
+        ["gh", "pr", *args, "--json", PR_FIELDS], cwd=repo, capture_output=True, text=True
+    )
+    if result.returncode:
+        raise OSError(result.stderr.strip())
+    return json.loads(result.stdout)
+
+
+def show_pr(pr):
+    print(f"\nPR #{pr['number']} {pr['title']}\n{pr['url']}")
+    print(f"state: {pr['state'].lower()}{' (draft)' if pr['isDraft'] else ''}, by {pr['author']['login']}, into {pr['baseRefName']}")
+    for check in pr["statusCheckRollup"]:
+        name = check.get("name") or check.get("context")
+        print(f"ci: {name}: {(check.get('conclusion') or check.get('state') or check.get('status')).lower()}")
+    if not pr["statusCheckRollup"]:
+        print("ci: none")
+    for issue in pr["closingIssuesReferences"]:
+        print(f"closes: {issue['url']}")
+    print(f"description:\n{pr['body'].strip() or '(empty)'}")
+
+
+def change(target):
+    repo = toplevel(os.getcwd())
+    if not repo:
+        sys.exit("gw: not inside a git repo")
+    pr, notes = None, []
+    link = re.match(r"https://[^/]+/([^/]+/[^/]+)/pull/(\d+)", target or "")
+    if link and not re.search(rf"[/:]{re.escape(link[1])}(\.git)?$", git_config(repo, "remote.origin.url"), re.I):
+        sys.exit(f"gw: that PR belongs to {link[1]}, so run this in a clone of it")
+    number = link[2] if link else target.lstrip("#") if target else ""
+    if number.isdigit():
+        pr = gh_json(repo, "view", number)
+        fetch(repo)
+        fetch(repo, f"pull/{number}/head")
+        branch, base, head = pr["headRefName"], pr["baseRefOid"], pr["headRefOid"]
+        base_name = pr["baseRefName"]
+    else:
+        branch = target or git(repo, "branch", "--show-current")
+        if not branch or branch.startswith("-"):
+            sys.exit("gw: give a branch or a PR number")
+        default = base_ref(repo)
+        base = base_name = git_config(repo, f"branch.{branch}.gw-base") or default
+        local = git(repo, "for-each-ref", f"refs/heads/{branch}")
+        head = f"refs/heads/{branch}" if local else f"refs/remotes/origin/{branch}"
+        if not local:
+            notes.append("only on origin, not checked out here")
+        elif not git(repo, "for-each-ref", f"refs/remotes/origin/{branch}"):
+            notes.append("not pushed")
+        elif git(repo, "rev-list", f"refs/remotes/origin/{branch}..{head}"):
+            notes.append("has local commits that aren't pushed")
+        if branch == git(repo, "branch", "--show-current") and git(repo, "status", "--porcelain"):
+            notes.append("has uncommitted changes, which aren't included")
+        try:
+            pr = next(iter(gh_json(repo, "list", "--head", branch, "--state", "open")), None)
+        except OSError as error:
+            notes.append(f"couldn't look for a PR: {error}")
+    base, head = git(repo, "merge-base", base, head), git(repo, "rev-parse", f"{head}^{{commit}}")
+    print(f"repo: {repo}\nbranch: {branch}, compared with {base_name}\nbase: {base}\nhead: {head}")
+    for note in notes:
+        print(f"note: {note}")
+    print(f"\ncommits:\n{git(repo, 'log', '--format=%h %s (by %an)', f'{base}..{head}') or '(none)'}")
+    print(f"\nfiles:\n{git(repo, 'diff', '--stat=200', base, head) or '(none)'}")
+    if pr:
+        show_pr(pr)
+
+
+def uses(pattern, folders):
+    for folder in folders:
+        repo = toplevel(folder)
+        if not repo:
+            print(f"== {folder}: not a git repo, not searched")
+            continue
+        try:
+            ref = base_ref(repo)
+        except subprocess.CalledProcessError as error:
+            print(f"== {repo}: couldn't fetch, not searched: {error.stderr.strip()}")
+            continue
+        found = subprocess.run(
+            ["git", "grep", "-nIE", "-e", pattern, ref, "--"], cwd=repo, capture_output=True, text=True
+        )
+        if found.returncode > 1:
+            sys.exit(f"gw: {found.stderr.strip()}")
+        lines = found.stdout.splitlines()
+        print(f"== {repo} at {ref}: {len(lines)} matches")
+        print("\n".join(line[:300] for line in lines[:MAX_MATCHES]))
+        if len(lines) > MAX_MATCHES:
+            print(f"... {len(lines) - MAX_MATCHES} more, so narrow the pattern")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="gw")
+    commands = parser.add_subparsers(dest="name", required=True)
+    add = commands.add_parser("check", help="run the repo's checks and record a pass for the current code")
+    add.add_argument("--force", action="store_true", help="run even if this code already passed")
+    add = commands.add_parser("start", help="create a task: branch, worktree, setup and task file")
+    add.add_argument("branch", help="type/slug")
+    add.add_argument("--issue", help="issue id or link to note in the task file")
+    add = commands.add_parser("add", help="add the current repo to a task: same branch, worktree, setup")
+    add.add_argument("task")
+    add = commands.add_parser("issue", help="print an issue using the gw.issue command")
+    add.add_argument("id")
+    commands.add_parser("tasks", help="list open tasks")
+    add = commands.add_parser("change", help="describe a PR or branch to review, without checking it out")
+    add.add_argument("target", nargs="?", help="PR number or link, or branch (default: the current one)")
+    add = commands.add_parser("uses", help="search the latest origin/dev or default branch of other repos")
+    add.add_argument("pattern", help="extended regular expression")
+    add.add_argument("repo", nargs="+")
+    add = commands.add_parser("finish", help="remove a merged task's worktrees and archive its task file")
+    add.add_argument("task")
+    commands.add_parser("hook", help="Claude Code hook that gates git commit")
+    args = parser.parse_args()
+    try:
+        if args.name == "check":
+            check(args.force)
+        elif args.name == "start":
+            start(args.branch, args.issue)
+        elif args.name == "add":
+            add_repo(args.task)
+        elif args.name == "issue":
+            show_issue(args.id)
+        elif args.name == "tasks":
+            list_tasks()
+        elif args.name == "change":
+            change(args.target)
+        elif args.name == "uses":
+            uses(args.pattern, args.repo)
+        elif args.name == "finish":
+            finish(args.task)
+        else:
+            hook()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"gw: {shlex.join(error.cmd)} failed:\n{(error.stderr or '').strip()}")
+    except OSError as error:
+        sys.exit(f"gw: {error}")
+
+
+if __name__ == "__main__":
+    main()
